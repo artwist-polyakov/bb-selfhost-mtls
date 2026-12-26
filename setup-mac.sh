@@ -9,7 +9,9 @@
 #                              (a repeated install keeps the earlier settings unless options change them)
 #   ./setup-mac.sh reload      let in the current device list after ./ca.sh issue or revoke
 #   ./setup-mac.sh renew       renew the site certificate when due (launchd runs it twice a day)
-#   ./setup-mac.sh status      services, site certificate and devices
+#   ./setup-mac.sh tunnel ...  hold the SSH tunnel with the given ssh options (launchd runs it)
+#   ./setup-mac.sh status      services, whether the public address reaches this Mac, certificate and devices;
+#                              fails when it does not
 #   ./setup-mac.sh uninstall   stop the services and remove BB_APP_URL from bb; keeps the CA, keys and certificate
 #
 # Re-run install after updating these files. bb keeps running: install changes only
@@ -187,16 +189,27 @@ write_agent() {
   AGENT_STARTED=1
 }
 
-# Waits until the tunnel's ssh keeps running for 15 s. It quits within 10 s when the VPS does not
-# answer (ConnectTimeout) and at once when the login or a port forward fails (ExitOnForwardFailure),
-# and launchd starts it again.
+# Prints the network interface that reaches the VPS past any VPN on this Mac, if the VPS answers there.
+# A VPN client accepts connections itself, even when the server behind it is silent, and drops them
+# while the Mac sleeps. en* is Wi-Fi, Ethernet or a phone on a cable; VPN interfaces have other names.
+direct_interface() {
+  local interface greeting
+  interface="$(netstat -rn -f inet | awk '$1 == "default" && $4 ~ /^en[0-9]+$/ { print $4; exit }' || true)"
+  [ -n "$interface" ] || return 0
+  greeting="$(nc -b "$interface" -G 5 -w 5 "${VPS#*@}" "$SSH_PORT" </dev/null 2>/dev/null | head -c 4 || true)"
+  if [ "$greeting" = "SSH-" ]; then echo "$interface"; fi
+}
+
+# Waits until the tunnel keeps running for 25 s: up to 10 s to pick the way to the VPS, then ssh quits
+# within 10 s when the VPS does not answer (ConnectTimeout) and at once when the login or a port
+# forward fails (ExitOnForwardFailure), and launchd starts it again.
 wait_for_tunnel() {
   local pid last="" stable=0
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 90); do
     pid="$(agent_pid tunnel)"
     if [ -n "$pid" ] && [ "$pid" = "$last" ]; then stable=$((stable + 1)); else stable=0; fi
     last="$pid"
-    [ "$stable" -lt 15 ] || return 0
+    [ "$stable" -lt 25 ] || return 0
     sleep 1
   done
   tail -n 20 "$LOG_DIR/tunnel.log" >&2 || true
@@ -311,14 +324,29 @@ reload_haproxy() {
   fi
 }
 
+# Succeeds when host:port answers with the certificate from site.pem, that is, when it leads to this
+# Mac's HAProxy. The certificate comes before the device check, so no device key is needed.
+serves_site_cert() {
+  local got
+  # openssl has no connection timeout of its own.
+  got="$(perl -e 'alarm shift; exec @ARGV' 10 "$OPENSSL" s_client -connect "$1" -servername "$DOMAIN" </dev/null 2>/dev/null |
+    "$OPENSSL" x509 -noout -fingerprint -sha256 2>/dev/null || true)"
+  [ -n "$got" ] && [ "$got" = "$("$OPENSSL" x509 -in "$SITE_PEM" -noout -fingerprint -sha256 2>/dev/null)" ]
+}
+
+# A running tunnel can still lead nowhere: only the whole way from the internet tells. The way out of
+# this Mac may go through a VPN that drops some connections, so one failure proves nothing.
+reaches_this_mac() {
+  for _ in 1 2 3; do
+    if serves_site_cert "$DOMAIN:443"; then return 0; fi
+  done
+  return 1
+}
+
 # Waits until HAProxy serves the certificate from site.pem.
 verify_served_cert() {
-  local want got
-  want="$("$OPENSSL" x509 -in "$SITE_PEM" -noout -fingerprint -sha256)"
   for _ in $(seq 1 40); do
-    got="$("$OPENSSL" s_client -connect "127.0.0.1:$PORT" -servername "$DOMAIN" </dev/null 2>/dev/null |
-      "$OPENSSL" x509 -noout -fingerprint -sha256 2>/dev/null || true)"
-    [ "$got" != "$want" ] || return 0
+    if serves_site_cert "127.0.0.1:$PORT"; then return 0; fi
     sleep 0.5
   done
   tail -n 20 "$LOG_DIR/haproxy.log" >&2 || true
@@ -371,7 +399,7 @@ cmd_install() {
   fi
 
   step "SSH tunnel to $VPS"
-  write_agent tunnel keepalive /usr/bin/ssh -F /dev/null -N -T -i "$KEY" -p "$SSH_PORT" \
+  write_agent tunnel keepalive "$BIN_DIR/setup-mac.sh" tunnel -F /dev/null -N -T -i "$KEY" -p "$SSH_PORT" \
     -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS" \
@@ -412,6 +440,20 @@ cmd_install() {
   echo "Check from here: ./check.sh --url https://$DOMAIN --cert $CA_DIR/devices/<name>/cert.pem --key $CA_DIR/devices/<name>/key.pem"
 }
 
+cmd_tunnel() {
+  [ $# -gt 0 ] || usage
+  load_conf
+  local interface
+  interface="$(direct_interface)"
+  if [ -n "$interface" ]; then
+    set -- -o "BindInterface=$interface" "$@"
+    echo "$(date '+%F %T') connecting to $VPS directly through $interface"
+  else
+    echo "$(date '+%F %T') connecting to $VPS by the default route"
+  fi
+  exec /usr/bin/ssh "$@"
+}
+
 cmd_reload() {
   load_conf
   apply_config
@@ -437,13 +479,19 @@ cmd_renew() {
 cmd_status() {
   load_conf
   echo "https://$DOMAIN -> VPS $VPS -> 127.0.0.1:$PORT (HAProxy) -> bb on 127.0.0.1:$BB_PORT"
-  local name state
+  local name state failed=0
   for name in tunnel haproxy renew; do
     state="$(launchctl print "$GUI/$LABEL.$name" 2>/dev/null | awk -F' = ' '
       $1 ~ /^\t(state|last exit code)$/ { sub(/^\t/, "", $1); out = out (out ? ", " : "") $1 " " $2 }
       END { print out }' || true)"
     printf '%-8s %s\n' "$name" "${state:-not loaded}"
   done
+  if reaches_this_mac; then
+    echo "https://$DOMAIN reaches this Mac"
+  else
+    failed=1
+    echo "https://$DOMAIN does NOT reach this Mac"
+  fi
   if [ -f "$SITE_PEM" ]; then
     echo "site certificate until $("$OPENSSL" x509 -in "$SITE_PEM" -noout -enddate | cut -d= -f2)"
   fi
@@ -454,6 +502,7 @@ cmd_status() {
       tail -n 3 "$LOG_DIR/$name.log"
     fi
   done
+  return "$failed"
 }
 
 cmd_uninstall() {
@@ -489,6 +538,7 @@ main() {
   install) cmd_install "$@" ;;
   reload) cmd_reload ;;
   renew) cmd_renew ;;
+  tunnel) cmd_tunnel "$@" ;;
   status) cmd_status ;;
   uninstall) cmd_uninstall ;;
   *) usage ;;

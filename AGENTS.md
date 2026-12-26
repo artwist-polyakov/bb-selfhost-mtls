@@ -5,7 +5,7 @@
 Готово, когда:
 
 1. `./check.sh` на Маке заканчивается строкой `All checks passed.`
-2. `./setup-mac.sh status` показывает `tunnel` и `haproxy` в состоянии `running`.
+2. `./setup-mac.sh status` показывает `tunnel` и `haproxy` в состоянии `running` и строку `https://<домен> reaches this Mac`.
 3. Пользователь открыл адрес на своём устройстве и увидел bb, а ответ агента в открытом треде появился сам.
 
 ## Сначала спросите
@@ -118,7 +118,7 @@ ssh root@<VPS> 'bash setup-vps.sh install --domain <домен> --pubkey "<ст�
   --key ~/.bb-selfhost-mtls/ca/devices/<устройство>/key.pem
 ```
 
-Нужна строка `All checks passed.` Повторяйте не чаще раза в 10 секунд, иначе сработает лимит VPS и появятся ложные `000`.
+Нужна строка `All checks passed.` Повторяйте не чаще раза в 10 секунд, иначе сработает лимит VPS и появятся ложные `000`. Если на Маке включён VPN и `000` появляется то в одной строке, то в другой, проверьте мимо VPN: команда — в разделе README «Если не работает».
 
 ### 9. Устройства
 
@@ -133,7 +133,7 @@ open -R ~/.bb-selfhost-mtls/ca/devices/<устройство>/<устройст�
 
 ### 10. Предложите
 
-- Не давать Маку засыпать: раздел README «Ограничения».
+- Не давать Маку засыпать: раздел README «Стабильность». `bb keep-awake enable` выполняйте только с согласия пользователя: батарея садится быстрее.
 - CAA-запись, которая не даст выпустить сертификат на домен никому, кроме этого Мака: раздел README «CAA-запись».
 - `bb plugin disable connect`, если облачный доступ bb больше не нужен. Выполняйте только с согласия пользователя.
 
@@ -142,7 +142,7 @@ open -R ~/.bb-selfhost-mtls/ca/devices/<устройство>/<устройст�
 | Что | Как | Ожидается |
 |---|---|---|
 | Снаружи | `./check.sh …` (шаг 8) | `All checks passed.` |
-| Службы Мака | `./setup-mac.sh status` | `tunnel` и `haproxy` — `state running`; у `renew` после первого запуска `last exit code 0` |
+| Службы Мака | `./setup-mac.sh status` | `tunnel` и `haproxy` — `state running`; `https://<домен> reaches this Mac`; у `renew` после первого запуска `last exit code 0` |
 | VPS | `ssh root@<VPS> 'bash setup-vps.sh status'` (под другим пользователем — через `sudo`) | `haproxy`, `ssh`, `fail2ban` — `active`; `tunnel: the Mac is connected` |
 | Отзыв, по желанию пользователя | с `BB_CA_PASS`, как в шаге 4: `./ca.sh issue probe && ./setup-mac.sh reload`, затем `./ca.sh revoke probe && ./setup-mac.sh reload`, затем команда шага 8 с `--revoked-cert` и `--revoked-key` из `~/.bb-selfhost-mtls/ca/devices/.revoked-probe-*/` | `PASS  revoked device: refused during TLS` |
 | Устройство | пользователь открывает адрес | bb открывается без предупреждений, тред обновляется сам |
