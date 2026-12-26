@@ -446,7 +446,9 @@ cmd_tunnel() {
   local interface
   interface="$(direct_interface)"
   if [ -n "$interface" ]; then
-    set -- -o "BindInterface=$interface" "$@"
+    # Not ssh's own BindInterface: that binds to the address of the interface, and with packet forwarding
+    # on (Internet Sharing, virtual machines) macOS may still send such a connection into the VPN.
+    set -- -o "ProxyCommand=/usr/bin/nc -b $interface %h %p" "$@"
     echo "$(date '+%F %T') connecting to $VPS directly through $interface"
   else
     echo "$(date '+%F %T') connecting to $VPS by the default route"
